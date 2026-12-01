@@ -585,7 +585,8 @@ async function initCloud(){
   }
   showLoginForm('');
 }
-let UI={page:'dashboard',rtab:'flow',ftab:'detail',ryear:'',rmonth:'',rcust:'',rperson:''};
+let UI={page:'dashboard',rtab:'flow',ftab:'detail',ryear:'',rmonth:'',rcust:'',rperson:'',pawnAsOf:''};
+function setPawnAsOf(v){UI.pawnAsOf=v||'';renderPage()}
 
 function custById(id){return DB.customers.find(c=>c.id===id)}
 function custName(id){const c=custById(id);return c?c.name:'—'}
@@ -625,19 +626,39 @@ function rateAt(t,d){
   let r=t.monthlyRate;(t.rateChanges||[]).forEach(c=>{if(pD(c.date)<=d)r=c.rate});
   return r;
 }
-function ticketEnd(t){
+/* ---- 历史时点快照（截止日）辅助：asOf 为空时完全走原逻辑，不影响其他页面 ---- */
+function asOfEnd(asOf){const d=pD(asOf);d.setHours(23,59,59,999);return d}
+function ticketVirtualAsOf(t,asOf){
+  // 截止日之后才赎回/绝当的当票，在截止日当时仍视为在当
+  if(!asOf)return t;
+  const v=Object.assign({},t);
+  if(v.status==='redeemed'&&v.redeemDate&&cmpISO(v.redeemDate,asOf)>0){v.status='active';v.redeemDate='';v.redeemAmount=0;v.dueDate=''}
+  if(v.status==='forfeit'){
+    const f=(DB.forfeits||[]).find(x=>x.ticketId===t.id);
+    if(f&&f.storeDate&&cmpISO(f.storeDate,asOf)>0)v.status='active';
+  }
+  return v;
+}
+function txSumAsOf(cat,linkField,linkId,asOf){
+  if(!asOf)return txSum(cat,linkField,linkId);
+  const nx=pD(asOf);nx.setDate(nx.getDate()+1);
+  return txSum(cat,linkField,linkId,iso(nx)); // 含截止日当天的流水
+}
+function ticketEnd(t,asOf){
   let end=new Date();end.setHours(23,59,59,999);
   if(t.status==='redeemed'&&t.redeemDate){const r=pD(t.redeemDate);if(r<end)end=r}
-  if(t.status==='forfeit'){const f=DB.forfeits.find(x=>x.ticketId===t.id);if(f&&f.storeDate){const s=pD(f.storeDate);if(s<end)end=s}}
+  if(t.status==='forfeit'){const f=(DB.forfeits||[]).find(x=>x.ticketId===t.id);if(f&&f.storeDate){const s=pD(f.storeDate);if(s<end)end=s}}
+  if(asOf){const lim=asOfEnd(asOf);if(lim<end)end=lim}
   return end;
 }
-function ticketPeriods(t){
+function ticketPeriods(t,asOf){
+  const v=asOf?ticketVirtualAsOf(t,asOf):t;
   const periods=[];
-  if(!t.pawnDate||!t.amount)return periods;
-  let cur=pD(t.pawnDate);
-  const end=ticketEnd(t);
+  if(!v.pawnDate||!v.amount)return periods;
+  let cur=pD(v.pawnDate);
+  const end=ticketEnd(v,asOf);
   let k=0;
-  const isRedeemed=(t.status==='redeemed'||t.status==='forfeit');
+  const isRedeemed=(v.status==='redeemed'||v.status==='forfeit');
   // 已结清且赎回日在收当当日或第一期内的，至少生成一期利息（不满一个月按一期收）
   const firstMonthEnd=addM(cur,1);
   const effEnd=isRedeemed&&end<=firstMonthEnd?firstMonthEnd:end;
@@ -648,25 +669,26 @@ function ticketPeriods(t){
       if(daysRemain>=0&&daysRemain<=3)break;
     }
     // 计算当期本金基数：第一期内赎回的，按全额本金计息（不满一月按一期收）
-    let returnedBefore=(t.initReturnedPrincipal||0)+txSum('收回当金','ticketId',t.id,iso(cur));
+    let returnedBefore=(v.initReturnedPrincipal||0)+txSum('收回当金','ticketId',v.id,iso(cur));
     if(k===0&&isRedeemed&&end<=firstMonthEnd){
       returnedBefore=0; // 第一期就赎回的，利息按全额算
     }
-    const base=Math.max(0,t.amount-returnedBefore);
-    const rate=rateAt(t,cur);
+    const base=Math.max(0,v.amount-returnedBefore);
+    const rate=rateAt(v,cur);
     const accrued=Math.round(base*rate/100);
     periods.push({from:iso(cur),to:iso(next),base:base,rate:rate,accrued:accrued,received:0});
     cur=next;k++;
   }
   return periods;
 }
-function ticketStats(t){
-  const fr=txSum('收回当金','ticketId',t.id);
-  const fi=txSum('当金利息收入','ticketId',t.id);
-  const returned=(t.initReturnedPrincipal||0)+fr;
-  const received=(t.initReceivedInterest||0)+fi;
-  const periods=ticketPeriods(t);
-  const accrued=(t.initAccruedInterest||0)+periods.reduce((s,p)=>s+p.accrued,0);
+function ticketStats(t,asOf){
+  const v=asOf?ticketVirtualAsOf(t,asOf):t;
+  const fr=txSumAsOf('收回当金','ticketId',t.id,asOf);
+  const fi=txSumAsOf('当金利息收入','ticketId',t.id,asOf);
+  const returned=(v.initReturnedPrincipal||0)+fr;
+  const received=(v.initReceivedInterest||0)+fi;
+  const periods=ticketPeriods(v,asOf);
+  const accrued=(v.initAccruedInterest||0)+periods.reduce((s,p)=>s+p.accrued,0);
   // 收息按「最早欠息的期数」顺序冲减，与收款日期无关（收款日期只登记在流水上）
   let pool=received;
   let earliestOwed=null;
@@ -675,15 +697,16 @@ function ticketStats(t){
     p.received=use;p.owed=p.accrued-use;pool-=use;
     if(p.owed>0&&!earliestOwed)earliestOwed={from:p.from,to:p.to,owed:p.owed,accrued:p.accrued,received:use};
   });
-  const receivablePrincipal=t.amount-returned;
-  const isClosed=t.status==='redeemed'||t.status==='forfeit';
+  const receivablePrincipal=v.amount-returned;
+  const isClosed=v.status==='redeemed'||v.status==='forfeit';
   const owedInterest=isClosed?0:Math.max(0,accrued-received);
-  const monthlyNow=(t.status==='active'||t.status==='renewed')?Math.round((t.amount-returned)*rateAt(t,new Date())/100):0;
+  const nowDate=asOf?pD(asOf):new Date();
+  const monthlyNow=(v.status==='active'||v.status==='renewed')?Math.round((v.amount-returned)*rateAt(v,nowDate)/100):0;
   // 「本期应收」= 最早欠息那一期的金额（已收过则为0），没有欠息时取下一期应交
   let currentDue=0,nextDueDate='';
   if(!isClosed){
     if(earliestOwed){currentDue=earliestOwed.owed;nextDueDate=earliestOwed.to}
-    else{const last=periods[periods.length-1];if(last){currentDue=monthlyNow;nextDueDate=iso(addM(pD(last.from),1))}else nextDueDate=iso(addM(pD(t.pawnDate),1))}
+    else{const last=periods[periods.length-1];if(last){currentDue=monthlyNow;nextDueDate=iso(addM(pD(last.from),1))}else nextDueDate=iso(addM(pD(v.pawnDate),1))}
   }
   return{returned:returned,received:received,accrued:accrued,receivablePrincipal:receivablePrincipal,owedInterest:owedInterest,owedTotal:receivablePrincipal+owedInterest,periods:periods,monthlyNow:monthlyNow,currentDue:currentDue,nextDueDate:nextDueDate,earliestOwed:earliestOwed};
 }
@@ -2252,18 +2275,20 @@ function rptPawnSummaryNav(){UI.ptab='pawnSummary';nav('pawn')}
 function rptFinSummaryNav(){UI.ftab='finSummary';nav('financing')}
 /* ---- 典当汇总表 ---- */
 function rptPawnSummary(){
-  const tks=DB.tickets.slice().sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
+  const asOf=UI.pawnAsOf||'';
+  const tks=DB.tickets.filter(t=>!asOf||!t.pawnDate||cmpISO(t.pawnDate,asOf)<=0).sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
   const byCust={};
   tks.forEach(t=>{const k=t.customerId;(byCust[k]=byCust[k]||[]).push(t)});
   let rows='',gA=0,gR=0,gI=0,gO=0,gAcc=0,gOwed=0;
   Object.keys(byCust).forEach(k=>{
     let pA=0,pR=0,pI=0,pO=0,pAcc=0,pOwed=0;
     byCust[k].forEach(t=>{
-      const st=ticketStats(t);
+      const st=ticketStats(t,asOf);
+      const v=asOf?ticketVirtualAsOf(t,asOf):t;
       pA+=t.amount;pR+=st.receivablePrincipal;pI+=st.received;pO+=st.owedTotal;pAcc+=st.accrued;pOwed+=st.owedInterest;
       rows+='<tr><td>'+esc(t.no)+'</td><td>'+esc(custName(k))+'</td><td>'+dispD(t.pawnDate)+'</td><td>'+esc(t.category||'')+'</td><td>'+esc(t.itemName||'')+'</td>'+
       '<td class="num">'+fmt(t.amount)+'</td><td class="ctr">'+t.monthlyRate+'%</td>'+
-      '<td class="ctr"><span class="tag '+stTag(t.status)+'">'+TK_ST[t.status]+'</span></td>'+
+      '<td class="ctr"><span class="tag '+stTag(v.status)+'">'+TK_ST[v.status]+'</span></td>'+
       '<td class="num">'+fmt(st.received)+'</td><td class="num">'+fmt(st.accrued)+'</td>'+
       '<td class="num">'+fmt(st.receivablePrincipal)+'</td><td class="num">'+fmt(st.owedInterest)+'</td><td class="num '+(st.owedTotal>0?'neg':'')+'">'+fmt(st.owedTotal)+'</td></tr>';
     });
@@ -2273,16 +2298,18 @@ function rptPawnSummary(){
   if(!tks.length)rows='<tr><td colspan="13" class="empty">暂无当票记录</td></tr>';
   else rows+='<tr class="sum"><td>总计</td><td></td><td></td><td></td><td></td><td class="num">'+fmt(gA)+'</td><td></td><td></td><td class="num">'+fmt(gI)+'</td><td class="num">'+fmt(gAcc)+'</td><td class="num">'+fmt(gR)+'</td><td class="num">'+fmt(gOwed)+'</td><td class="num '+(gO>0?'neg':'')+'">'+fmt(gO)+'</td></tr>';
   return '<div class="card">'+
-  '<h3><span>通惠典当行典当汇总表</span><span class="tools no-print"><button class="btn ghost no-print" onclick="App.expPawnSummary()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
-  '<div class="rpt-sub">截至 '+dispD(todayISO())+'　客户 '+Object.keys(byCust).length+' 位 · 当票 '+tks.length+' 笔</div>'+
+  '<h3><span>通惠典当行典当汇总表</span><span class="tools no-print"><label style="font-size:12px;font-weight:normal;display:inline-flex;align-items:center;gap:6px;white-space:nowrap">统计截止<input type="date" id="pawn_asof" value="'+asOf+'" onchange="App.setPawnAsOf(this.value)" style="font-size:12px;padding:3px 6px"></label><button class="btn ghost no-print" onclick="App.setPawnAsOf(\'\')">全部</button><button class="btn ghost no-print" onclick="App.expPawnSummary()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
+  '<div class="rpt-sub">'+(asOf?('截至 '+dispD(asOf)+'（历史时点快照）'):('截至 '+dispD(todayISO())+'（全部累计）'))+'　客户 '+Object.keys(byCust).length+' 位 · 当票 '+tks.length+' 笔</div>'+
   '<div class="tblwrap"><table class="tbl"><thead><tr><th>当票号</th><th>典当人</th><th>收当日期</th><th>品类</th><th>品名</th><th class="num">当金</th><th class="ctr">月费率</th><th class="ctr">状态</th><th class="num">已收利息</th><th class="num">应收利息</th><th class="num">应收本金</th><th class="num">欠利息</th><th class="num">欠本利合计</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
 }
 function expPawnSummary(){
-  const tks=DB.tickets.slice().sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
+  const asOf=UI.pawnAsOf||'';
+  const tks=DB.tickets.filter(t=>!asOf||!t.pawnDate||cmpISO(t.pawnDate,asOf)<=0).sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
   const rows=[['当票号','典当人','收当日期','品类','品名','当金','月费率%','状态','已收利息','应收利息','应收本金','欠利息','欠本利合计']];
-  tks.forEach(t=>{const st=ticketStats(t);
-    rows.push([t.no,custName(t.customerId),dispD(t.pawnDate),t.category||'',t.itemName||'',t.amount,t.monthlyRate,TK_ST[t.status],st.received,st.accrued,st.receivablePrincipal,st.owedInterest,st.owedTotal])});
-  exportXLS('典当汇总表','通惠典当行典当汇总表',rows);
+  tks.forEach(t=>{const st=ticketStats(t,asOf);
+    const v=asOf?ticketVirtualAsOf(t,asOf):t;
+    rows.push([t.no,custName(t.customerId),dispD(t.pawnDate),t.category||'',t.itemName||'',t.amount,t.monthlyRate,TK_ST[v.status],st.received,st.accrued,st.receivablePrincipal,st.owedInterest,st.owedTotal])});
+  exportXLS('典当汇总表'+(asOf?'_截至'+asOf:''),'通惠典当行典当汇总表'+(asOf?'（截至'+asOf+' 历史时点）':''),rows);
 }
 /* ---- 筹资汇总表 ---- */
 function rptFinSummary(){
@@ -2796,7 +2823,7 @@ function intDiagShow(){
   html+=tbl(d.pawnItems,d.pawnGap,d.pawnResidual,'当金利息收入');
   if(Math.abs(d.finGap)<=0.5&&Math.abs(d.pawnGap)<=0.5)html='<div style="font-size:13px;color:#080;font-weight:bold">✓ 两张口径完全一致，没有差异。</div>';
   openModal('利息对账诊断（利润表 vs 汇总表）',html,
-    '<button class="btn" onclick="App.expIntDiag()">导出Excel</button><button class="btn ghost" onclick="App.closeModal()">关闭</button>');
+    '<button class="btn danger" onclick="App.clearDupInitPreview()">清除重复期初利息</button><button class="btn" onclick="App.expIntDiag()">导出Excel</button><button class="btn ghost" onclick="App.closeModal()">关闭</button>');
 }
 function expIntDiag(){
   const d=intDiagData();
@@ -2811,6 +2838,65 @@ function expIntDiag(){
   rows.push(['','','筹资其他口径差',,d.finResidual,'']);
   rows.push(['','','当金其他口径差',,d.pawnResidual,'']);
   exportXLS('利息对账诊断','利息对账诊断（利润表累计 vs 汇总表合计）',rows);
+}
+/* ---- 清除重复登记的期初已收利息（诊断修复，保守筛选版） ----
+   问题：旧账导入时把已在流水里收过的利息又登记成「期初已收利息」，
+        ticketStats.received = 期初 + 流水，导致重复计算（如杜华玲 23800+23800=47600）。
+   修复：只清除「流水收息 ≥ 期初利息」的当票（利息确已在流水收过，属重复登记），
+        把 initReceivedInterest 清零，让「已收利息」只按流水计算。
+        流水收息 < 期初利息的当票不清除（可能是真实的历史期初基线，清掉会丢收入）。
+   流程：先预览（分「可清除」/「保留」两组列出）→ 用户确认 → 执行前再校验一次 → 清除并保存。 */
+let pendingClearInitIds=[];
+function clearInitFlowSum(t){return txSum('当金利息收入','ticketId',t.id)}
+function clearInitIsDup(t){const init=num(t.initReceivedInterest);return init>0&&clearInitFlowSum(t)+0.005>=init}
+function clearDupInitPreview(){
+  const all=DB.tickets.filter(t=>num(t.initReceivedInterest)>0);
+  if(!all.length){toast('没有登记期初已收利息的当票');return}
+  const clearable=all.filter(clearInitIsDup);
+  const excluded=all.filter(t=>!clearInitIsDup(t));
+  if(!clearable.length){toast('没有「流水收息 ≥ 期初利息」的当票；'+excluded.length+' 张的期初利息无流水覆盖，未清除');return}
+  pendingClearInitIds=clearable.map(t=>t.id);
+  const cmpT=(a,b)=>cmpISO(a.pawnDate,b.pawnDate);
+  let html='<div class="hint">清除规则：<b>只清除「流水收息 ≥ 期初利息」的当票</b>——这类利息已在资金流水里收过，期初再登记一次属重复。清除后已收利息只按流水算，欠息重算。流水收息不足期初的当票保留不动（可能是真实历史期初基线）。</div>';
+  html+='<div style="margin-top:10px;font-weight:bold;color:#c00">可清除 '+clearable.length+' 张（流水已覆盖）：</div>';
+  html+='<table class="tbl" style="font-size:12px;margin-top:6px"><thead><tr><th>当票号</th><th>典当人</th><th class="num">期初利息</th><th class="num">流水收息</th><th class="num">当前已收</th><th class="num">清除后已收</th></tr></thead><tbody>';
+  let sInit=0,sFlow=0;
+  clearable.slice().sort(cmpT).forEach(t=>{
+    const init=num(t.initReceivedInterest);
+    const flow=clearInitFlowSum(t);
+    sInit+=init;sFlow+=flow;
+    html+='<tr><td>'+esc(t.no)+'</td><td>'+esc(custName(t.customerId))+'</td><td class="num">'+fmt(init)+'</td><td class="num">'+fmt(flow)+'</td><td class="num">'+fmt(init+flow)+'</td><td class="num">'+fmt(flow)+'</td></tr>';
+  });
+  html+='<tr class="sum"><td colspan="2">合计 '+clearable.length+' 张</td><td class="num">'+fmt(sInit)+'</td><td class="num">'+fmt(sFlow)+'</td><td class="num">'+fmt(sInit+sFlow)+'</td><td class="num">'+fmt(sFlow)+'</td></tr>';
+  html+='</tbody></table>';
+  if(excluded.length){
+    html+='<div style="margin-top:14px;font-weight:bold;color:#666">保留 '+excluded.length+' 张（流水收息 &lt; 期初利息，不清除）：</div>';
+    html+='<table class="tbl" style="font-size:12px;margin-top:6px"><thead><tr><th>当票号</th><th>典当人</th><th class="num">期初利息</th><th class="num">流水收息</th><th>保留原因</th></tr></thead><tbody>';
+    excluded.slice().sort(cmpT).forEach(t=>{
+      html+='<tr><td>'+esc(t.no)+'</td><td>'+esc(custName(t.customerId))+'</td><td class="num">'+fmt(num(t.initReceivedInterest))+'</td><td class="num">'+fmt(clearInitFlowSum(t))+'</td><td class="muted">流水未覆盖，清除会丢失这笔收入</td></tr>';
+    });
+    html+='</tbody></table>';
+  }
+  openModal('清除重复期初利息 · 预览（仅流水已覆盖）',html,
+    '<button class="btn danger" onclick="App.clearDupInitExec()">确认清除 '+clearable.length+' 张</button><button class="btn ghost" onclick="App.closeModal()">取消</button>');
+}
+function clearDupInitExec(){
+  if(!pendingClearInitIds.length){closeModal();return}
+  // 执行前再按同一规则校验一次，防止预览后数据被改动
+  const valid=pendingClearInitIds.filter(id=>{
+    const t=DB.tickets.find(x=>x.id===id);
+    return t&&clearInitIsDup(t);
+  });
+  if(!valid.length){pendingClearInitIds=[];closeModal();toast('没有符合清除条件的当票，已取消');return}
+  if(!confirm('确认清除 '+valid.length+' 张当票的期初已收利息？\n\n这些当票的利息均已在流水里收过，清除后已收利息只按流水计算。\n此操作会同步到云端，建议先下载整库备份。'))return;
+  let n=0,total=0;
+  valid.forEach(id=>{
+    const t=DB.tickets.find(x=>x.id===id);
+    if(t&&num(t.initReceivedInterest)>0){total+=num(t.initReceivedInterest);t.initReceivedInterest=0;n++}
+  });
+  pendingClearInitIds=[];
+  saveDB();closeModal();renderPage();
+  toast('已清除 '+n+' 张当票的期初利息，合计 '+fmt(total)+' 元');
 }
 
 /* ================= 弹窗 / 导出基础 ================= */
@@ -2882,6 +2968,8 @@ function renderData(c){
   '<button class="btn ghost" onclick="App.expData(\'forfeit\')">绝当台账</button>'+
   '<button class="btn ghost" onclick="App.expData(\'fee\')">费用明细</button></div>'+
   '<div class="hint" style="margin-top:10px">报表类（流水表/按户登记表/筹资汇总/费用明细/汇总/来源去向/利润表）在「报表中心」各页右上角导出。</div></div>'+
+  '<div class="card"><h3>期初利息修复</h3><div class="hint">旧账导入时若把已在流水里收过的利息又登记成「期初已收利息」，会造成重复计算。可清除所有当票的期初利息，让已收利息只按流水计算。操作前会先预览核对。</div>'+
+  '<div style="margin-top:10px;display:flex;gap:9px;flex-wrap:wrap"><button class="btn danger" onclick="App.clearDupInitPreview()">清除重复期初利息（先预览）</button></div></div>'+
   '<div class="card"><h3>备份与恢复</h3><div style="display:flex;gap:9px;flex-wrap:wrap">'+
   '<button class="btn" onclick="App.backupDB()">下载整库备份</button>'+
   '<label class="btn ghost" style="cursor:pointer">恢复备份<input type="file" accept=".json" style="display:none" onchange="App.restoreDB(this)"></label>'+
@@ -4315,12 +4403,12 @@ const App={
   newCustomer:newCustomer,saveCustomer:saveCustomer,delCustomer:delCustomer,
   rptCustomerPawn:rptCustomerPawn,rptFinPerson:rptFinPerson,
   rptCustomerPawnNav:rptCustomerPawnNav,rptFinPersonNav:rptFinPersonNav,rptPawnPersonNav:rptPawnPersonNav,
-  rptPawnSummaryNav:rptPawnSummaryNav,rptFinSummaryNav:rptFinSummaryNav,
+  rptPawnSummaryNav:rptPawnSummaryNav,rptFinSummaryNav:rptFinSummaryNav,setPawnAsOf:setPawnAsOf,
   expPawnSummary:expPawnSummary,
   disposeForfeit:disposeForfeit,saveDispose:saveDispose,delForfeit:delForfeit,
   setRTab:setRTab,setFeeTab:setFeeTab,setRYear:setRYear,setRMonth:setRMonth,setRCust:setRCust,setRPerson:setRPerson,setRPawn:setRPawn,searchPawn:searchPawn,searchCustPawn:searchCustPawn,searchFinPerson:searchFinPerson,prevPawnPerson:prevPawnPerson,nextPawnPerson:nextPawnPerson,prevCustPawn:prevCustPawn,nextCustPawn:nextCustPawn,
   expFlow:expFlow,expCustPawn:expCustPawn,expFinSummary:expFinSummary,expFinPerson:expFinPerson,expPawnPerson:expPawnPerson,
-  expFee:expFee,expFeeSummary:expFeeSummary,expSummary:expSummary,expSources:expSources,expProfit:expProfit,intDiagShow:intDiagShow,expIntDiag:expIntDiag,
+  expFee:expFee,expFeeSummary:expFeeSummary,expSummary:expSummary,expSources:expSources,expProfit:expProfit,intDiagShow:intDiagShow,expIntDiag:expIntDiag,clearDupInitPreview:clearDupInitPreview,clearDupInitExec:clearDupInitExec,
   expPawnReminder:expPawnReminder,expFinReminder:expFinReminder,expDueReminder:expDueReminder,
   closeModal:closeModal,saveSettings:saveSettings,addFeeItem:addFeeItem,delFeeItem:delFeeItem,
   impFile:impFile,impParse:impParse,impConfirm:impConfirm,expData:expData,
