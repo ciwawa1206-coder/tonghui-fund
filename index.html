@@ -2166,7 +2166,7 @@ function rptFlow(){
   '<button class="btn ghost no-print" onclick="App.expFlow()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
   '<div class="rpt-sub">'+y+'年'+(m?(+m)+'月':'全年')+'　共 '+flows.length+' 笔</div>'+
   '<div class="tblwrap"><table class="tbl"><thead>'+
-  '<tr><th rowspan="2" class="ctr">序号</th><th rowspan="2" class="ctr">日期</th><th rowspan="2" class="ctr">摘要</th><th colspan="4" class="ctr" style="background:var(--g100)">收入资金</th><th colspan="5" class="ctr" style="background:var(--g100)">支出资金</th><th rowspan="2" class="ctr bal" style="background:var(--yellow)">余额</th></tr>'+
+  '<tr><th rowspan="2" class="ctr">序号</th><th rowspan="2" class="ctr">日期</th><th rowspan="2" class="ctr">摘要</th><th colspan="'+CAT_IN.length+'" class="ctr" style="background:var(--g100)">收入资金</th><th colspan="'+CAT_OUT.length+'" class="ctr" style="background:var(--g100)">支出资金</th><th rowspan="2" class="ctr bal" style="background:var(--yellow)">余额</th></tr>'+
   '<tr>'+CATS.map(cat=>'<th class="num">'+cat.replace('收入','').replace('支出','').replace('资金','')+'</th>').join('')+'</tr></thead>'+
   '<tbody><tr class="grp"><td></td><td></td><td>期初余额</td>'+CATS.map(()=>'<td></td>').join('')+'<td class="num bal'+(openB<0?' neg':'')+'">'+fmtC(openB)+'</td></tr>'+rows+
   '<tr class="sum"><td></td><td></td><td>合计</td>'+sums+'<td class="num bal'+(bal<0?' neg':'')+'">'+fmtC(bal)+'</td></tr></tbody></table></div>'+
