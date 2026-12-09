@@ -585,8 +585,10 @@ async function initCloud(){
   }
   showLoginForm('');
 }
-let UI={page:'dashboard',rtab:'flow',ftab:'detail',ryear:'',rmonth:'',rcust:'',rperson:'',pawnAsOf:''};
+let UI={page:'dashboard',rtab:'flow',ftab:'detail',ryear:'',rmonth:'',rcust:'',rperson:'',pawnAsOf:'',finBalFilter:'',pawnStatus:''};
 function setPawnAsOf(v){UI.pawnAsOf=v||'';renderPage()}
+function setFinBalFilter(v){UI.finBalFilter=v||'';renderPage()}
+function setPawnStatus(v){UI.pawnStatus=v||'';renderPage()}
 
 function custById(id){return DB.customers.find(c=>c.id===id)}
 function custName(id){const c=custById(id);return c?c.name:'—'}
@@ -2274,9 +2276,16 @@ function rptCustomerPawnNav(cid){UI.ptab='customerPawn';UI.rcust=cid;nav('pawn')
 function rptPawnSummaryNav(){UI.ptab='pawnSummary';nav('pawn')}
 function rptFinSummaryNav(){UI.ftab='finSummary';nav('financing')}
 /* ---- 典当汇总表 ---- */
+function pawnStatusFiltered(){
+  const asOf=UI.pawnAsOf||'';
+  const st=UI.pawnStatus||'';
+  let list=DB.tickets.filter(t=>!asOf||!t.pawnDate||cmpISO(t.pawnDate,asOf)<=0).sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
+  if(!st)return list;
+  return list.filter(t=>{const v=asOf?ticketVirtualAsOf(t,asOf):t;return v.status===st});
+}
 function rptPawnSummary(){
   const asOf=UI.pawnAsOf||'';
-  const tks=DB.tickets.filter(t=>!asOf||!t.pawnDate||cmpISO(t.pawnDate,asOf)<=0).sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
+  const tks=pawnStatusFiltered();
   const byCust={};
   tks.forEach(t=>{const k=t.customerId;(byCust[k]=byCust[k]||[]).push(t)});
   let rows='',gA=0,gR=0,gI=0,gO=0,gAcc=0,gOwed=0;
@@ -2297,23 +2306,35 @@ function rptPawnSummary(){
   });
   if(!tks.length)rows='<tr><td colspan="13" class="empty">暂无当票记录</td></tr>';
   else rows+='<tr class="sum"><td>总计</td><td></td><td></td><td></td><td></td><td class="num">'+fmt(gA)+'</td><td></td><td></td><td class="num">'+fmt(gI)+'</td><td class="num">'+fmt(gAcc)+'</td><td class="num">'+fmt(gR)+'</td><td class="num">'+fmt(gOwed)+'</td><td class="num '+(gO>0?'neg':'')+'">'+fmt(gO)+'</td></tr>';
+  const pst=UI.pawnStatus||'';
+  const statBtns=[['','全部'],['active','在当'],['renewed','续当'],['redeemed','已赎回'],['forfeit','绝当']].map(function(x){
+    return '<button class="btn '+(pst===x[0]?'':'ghost')+' no-print" onclick="App.setPawnStatus(\''+x[0]+'\')" style="padding:3px 8px">'+x[1]+'</button>';
+  }).join('');
   return '<div class="card">'+
-  '<h3><span>通惠典当行典当汇总表</span><span class="tools no-print"><label style="font-size:12px;font-weight:normal;display:inline-flex;align-items:center;gap:6px;white-space:nowrap">统计截止<input type="date" id="pawn_asof" value="'+asOf+'" onchange="App.setPawnAsOf(this.value)" style="font-size:12px;padding:3px 6px"></label><button class="btn ghost no-print" onclick="App.setPawnAsOf(\'\')">全部</button><button class="btn ghost no-print" onclick="App.expPawnSummary()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
-  '<div class="rpt-sub">'+(asOf?('截至 '+dispD(asOf)+'（历史时点快照）'):('截至 '+dispD(todayISO())+'（全部累计）'))+'　客户 '+Object.keys(byCust).length+' 位 · 当票 '+tks.length+' 笔</div>'+
+  '<h3><span>通惠典当行典当汇总表</span><span class="tools no-print"><label style="font-size:12px;font-weight:normal;display:inline-flex;align-items:center;gap:6px;white-space:nowrap">统计截止<input type="date" id="pawn_asof" value="'+asOf+'" onchange="App.setPawnAsOf(this.value)" style="font-size:12px;padding:3px 6px"></label>'+statBtns+'<button class="btn ghost no-print" onclick="App.expPawnSummary()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
+  '<div class="rpt-sub">'+(asOf?('截至 '+dispD(asOf)+'（历史时点快照）'):('截至 '+dispD(todayISO())+'（全部累计）'))+'　客户 '+Object.keys(byCust).length+' 位 · 当票 '+tks.length+' 笔'+(pst?' · 状态：'+(TK_ST[pst]||pst):'')+'</div>'+
   '<div class="tblwrap"><table class="tbl"><thead><tr><th>当票号</th><th>典当人</th><th>收当日期</th><th>品类</th><th>品名</th><th class="num">当金</th><th class="ctr">月费率</th><th class="ctr">状态</th><th class="num">已收利息</th><th class="num">应收利息</th><th class="num">应收本金</th><th class="num">欠利息</th><th class="num">欠本利合计</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
 }
 function expPawnSummary(){
   const asOf=UI.pawnAsOf||'';
-  const tks=DB.tickets.filter(t=>!asOf||!t.pawnDate||cmpISO(t.pawnDate,asOf)<=0).sort((a,b)=>cmpISO(a.pawnDate,b.pawnDate));
+  const pst=UI.pawnStatus||'';
+  const tks=pawnStatusFiltered();
   const rows=[['当票号','典当人','收当日期','品类','品名','当金','月费率%','状态','已收利息','应收利息','应收本金','欠利息','欠本利合计']];
   tks.forEach(t=>{const st=ticketStats(t,asOf);
     const v=asOf?ticketVirtualAsOf(t,asOf):t;
     rows.push([t.no,custName(t.customerId),dispD(t.pawnDate),t.category||'',t.itemName||'',t.amount,t.monthlyRate,TK_ST[v.status],st.received,st.accrued,st.receivablePrincipal,st.owedInterest,st.owedTotal])});
-  exportXLS('典当汇总表'+(asOf?'_截至'+asOf:''),'通惠典当行典当汇总表'+(asOf?'（截至'+asOf+' 历史时点）':''),rows);
+  const tag=(asOf?'_截至'+asOf:'')+(pst?'_'+TK_ST[pst]:'');
+  exportXLS('典当汇总表'+tag,'通惠典当行典当汇总表'+(asOf?'（截至'+asOf+' 历史时点）':'')+(pst?'（'+(TK_ST[pst]||pst)+'）':''),rows);
 }
 /* ---- 筹资汇总表 ---- */
+function finBalFiltered(){
+  const f=UI.finBalFilter||'';
+  let list=DB.financing.filter(x=>!x.noFlow).sort((a,b)=>cmpISO(a.date,b.date));
+  if(!f)return list;
+  return list.filter(x=>{const b=finStats(x).balance;return f==='has'?b>0:f==='none'?b<=0:true});
+}
 function rptFinSummary(){
-  const fins=DB.financing.filter(f=>!f.noFlow).sort((a,b)=>cmpISO(a.date,b.date));
+  const fins=finBalFiltered();
   const byPerson={};
   fins.forEach(f=>{const k=f.customerId;(byPerson[k]=byPerson[k]||[]).push(f)});
   let rows='',gA=0,gI=0,gR=0,gB=0;
@@ -2328,19 +2349,23 @@ function rptFinSummary(){
     gA+=pA;gI+=pI;gR+=pR;gB+=pB;
     rows+='<tr class="grp"><td>'+esc(custName(k))+' 小计</td><td></td><td class="num">'+fmt(pA)+'</td><td></td><td colspan="2"></td><td class="num">'+fmt(pI)+'</td><td></td><td class="num">'+fmt(pR)+'</td><td class="num bal">'+fmt(pB)+'</td></tr>';
   });
-  if(!fins.length)rows='<tr><td colspan="10" class="empty">暂无筹资记录</td></tr>';
+  const fl=UI.finBalFilter||'';
+  const flabel=fl==='has'?'有余额':fl==='none'?'无余额':'全部';
+  if(!fins.length)rows='<tr><td colspan="10" class="empty">暂无筹资记录'+(fl?('（'+flabel+'）'):'')+'</td></tr>';
   else rows+='<tr class="sum"><td>总计</td><td></td><td class="num">'+fmt(gA)+'</td><td></td><td colspan="2"></td><td class="num">'+fmt(gI)+'</td><td></td><td class="num">'+fmt(gR)+'</td><td class="num bal">'+fmt(gB)+'</td></tr>';
   return '<div class="card">'+
-  '<h3><span>通惠典当行筹资汇总表</span><span class="tools no-print"><button class="btn ghost no-print" onclick="App.expFinSummary()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
-  '<div class="rpt-sub">截至 '+dispD(todayISO())+'　筹资人 '+Object.keys(byPerson).length+' 位 · '+fins.length+' 笔</div>'+
+  '<h3><span>通惠典当行筹资汇总表</span><span class="tools no-print"><label style="font-size:12px;font-weight:normal;display:inline-flex;align-items:center;gap:6px;white-space:nowrap">筹资余额<select onchange="App.setFinBalFilter(this.value)" style="font-size:12px;padding:3px 6px"><option value="" '+(fl===''?'selected':'')+'>全部</option><option value="has" '+(fl==='has'?'selected':'')+'>有余额</option><option value="none" '+(fl==='none'?'selected':'')+'>无余额</option></select></label><button class="btn ghost no-print" onclick="App.expFinSummary()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
+  '<div class="rpt-sub">截至 '+dispD(todayISO())+'　筹资人 '+Object.keys(byPerson).length+' 位 · '+fins.length+' 笔'+(fl?' · 筛选：'+flabel:'')+'</div>'+
   '<div class="tblwrap"><table class="tbl"><thead><tr><th>姓名</th><th>日期</th><th class="num">金额</th><th class="ctr">月利率</th><th>卡号</th><th>银行</th><th class="num">利息支付合计</th><th class="ctr">有退款</th><th class="num">退款金额</th><th class="num bal">筹资余额</th></tr></thead><tbody>'+rows+'</tbody></table></div></div>';
 }
 function expFinSummary(){
-  const fins=DB.financing.filter(f=>!f.noFlow).sort((a,b)=>cmpISO(a.date,b.date));
+  const fins=finBalFiltered();
+  const fl=UI.finBalFilter||'';
+  const flabel=fl==='has'?'有余额':fl==='none'?'无余额':'';
   const rows=[['姓名','日期','金额','月利率','卡号','银行','利息支付合计','退款金额','筹资余额']];
   fins.forEach(f=>{const st=finStats(f);
     rows.push([custName(f.customerId),dispD(f.date),f.amount,f.monthlyRate+'%',f.cardNo||'',f.bank||'',st.paid,st.refunded,st.balance])});
-  exportXLS('筹资汇总表','通惠典当行筹资汇总表',rows);
+  exportXLS('筹资汇总表'+(flabel?'_'+flabel:''),'通惠典当行筹资汇总表'+(flabel?'（'+flabel+'）':''),rows);
 }
 /* ---- 筹资人明细表 ---- */
 function rptFinPerson(pid){
@@ -2367,7 +2392,7 @@ function rptFinPerson(pid){
   if(!pid&&finCusts.length){pid=finCusts[0].id;UI.rperson=pid;return rptFinPerson(pid)}
   if(pid&&!finCusts.some(x=>x.id===pid)&&finCusts.length){pid=finCusts[0].id;UI.rperson=pid;return rptFinPerson(pid)}
   return '<div class="card">'+
-  '<h3><span>通惠典当行筹资明细表</span><span class="tools no-print"><input type="text" class="no-print" id="rpt_fin_person_search" list="rpt_fin_person_list" placeholder="输入姓名搜索" value="'+esc(cust.name)+'" onchange="App.searchFinPerson(this.value)" onkeydown="if(event.key===\'Enter\'){App.searchFinPerson(this.value)}" style="width:140px"><datalist id="rpt_fin_person_list">'+opts+'</datalist>'+
+  '<h3><span>通惠典当行筹资明细表</span><span class="tools no-print"><button class="btn ghost no-print" onclick="App.prevFinPerson()" title="上一位">◀</button><input type="text" class="no-print" id="rpt_fin_person_search" list="rpt_fin_person_list" placeholder="输入姓名搜索" value="'+esc(cust.name)+'" onchange="App.searchFinPerson(this.value)" onkeydown="if(event.key===\'Enter\'){App.searchFinPerson(this.value)}" style="width:140px"><button class="btn ghost no-print" onclick="App.nextFinPerson()" title="下一位">▶</button><datalist id="rpt_fin_person_list">'+opts+'</datalist>'+
   '<button class="btn ghost no-print" onclick="App.expFinPerson()">导出Excel</button><button class="btn ghost no-print" onclick="window.print()">打印</button></span></h3>'+
   '<div class="rpt-sub">筹资人：'+esc(cust.name)+'　共 '+fins.length+' 笔筹资 · 实际付息 '+fmt(finPaySumByCust(pid)+fins.reduce((s,f)=>s+(f.initPaidInterest||0),0))+' 元 · 已冲减至各笔 '+fmt(tPaid)+' 元</div>'+
   (body||'<div class="empty">请选择筹资人</div>')+'</div>';
@@ -2380,6 +2405,17 @@ function searchFinPerson(name){
   let c=finCusts.find(x=>x.name===name);
   if(!c)c=finCusts.find(x=>x.name.includes(name)||name.includes(x.name));
   if(c){UI.rperson=c.id;renderPage()}
+}
+function finPersonList(){return DB.customers.filter(x=>DB.financing.some(f=>f.customerId===x.id)).sort((a,b)=>a.name.localeCompare(b.name))}
+function prevFinPerson(){
+  const list=finPersonList();if(!list.length)return;
+  const idx=list.findIndex(x=>x.id===UI.rperson);
+  UI.rperson=list[(idx<=0?list.length:idx)-1].id;renderPage();
+}
+function nextFinPerson(){
+  const list=finPersonList();if(!list.length)return;
+  const idx=list.findIndex(x=>x.id===UI.rperson);
+  UI.rperson=list[(idx<0?0:idx+1)%list.length].id;renderPage();
 }
 function rptFinPersonNav(pid){UI.ftab='finPerson';UI.rperson=pid;nav('financing')}
 /* ---- 典当人明细表 ---- */
@@ -4403,10 +4439,10 @@ const App={
   newCustomer:newCustomer,saveCustomer:saveCustomer,delCustomer:delCustomer,
   rptCustomerPawn:rptCustomerPawn,rptFinPerson:rptFinPerson,
   rptCustomerPawnNav:rptCustomerPawnNav,rptFinPersonNav:rptFinPersonNav,rptPawnPersonNav:rptPawnPersonNav,
-  rptPawnSummaryNav:rptPawnSummaryNav,rptFinSummaryNav:rptFinSummaryNav,setPawnAsOf:setPawnAsOf,
+  rptPawnSummaryNav:rptPawnSummaryNav,rptFinSummaryNav:rptFinSummaryNav,setPawnAsOf:setPawnAsOf,setFinBalFilter:setFinBalFilter,setPawnStatus:setPawnStatus,
   expPawnSummary:expPawnSummary,
   disposeForfeit:disposeForfeit,saveDispose:saveDispose,delForfeit:delForfeit,
-  setRTab:setRTab,setFeeTab:setFeeTab,setRYear:setRYear,setRMonth:setRMonth,setRCust:setRCust,setRPerson:setRPerson,setRPawn:setRPawn,searchPawn:searchPawn,searchCustPawn:searchCustPawn,searchFinPerson:searchFinPerson,prevPawnPerson:prevPawnPerson,nextPawnPerson:nextPawnPerson,prevCustPawn:prevCustPawn,nextCustPawn:nextCustPawn,
+  setRTab:setRTab,setFeeTab:setFeeTab,setRYear:setRYear,setRMonth:setRMonth,setRCust:setRCust,setRPerson:setRPerson,setRPawn:setRPawn,searchPawn:searchPawn,searchCustPawn:searchCustPawn,searchFinPerson:searchFinPerson,prevFinPerson:prevFinPerson,nextFinPerson:nextFinPerson,prevPawnPerson:prevPawnPerson,nextPawnPerson:nextPawnPerson,prevCustPawn:prevCustPawn,nextCustPawn:nextCustPawn,
   expFlow:expFlow,expCustPawn:expCustPawn,expFinSummary:expFinSummary,expFinPerson:expFinPerson,expPawnPerson:expPawnPerson,
   expFee:expFee,expFeeSummary:expFeeSummary,expSummary:expSummary,expSources:expSources,expProfit:expProfit,intDiagShow:intDiagShow,expIntDiag:expIntDiag,clearDupInitPreview:clearDupInitPreview,clearDupInitExec:clearDupInitExec,
   expPawnReminder:expPawnReminder,expFinReminder:expFinReminder,expDueReminder:expDueReminder,
