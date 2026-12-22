@@ -363,6 +363,22 @@ function migrateClosedInit(){
   if(fixed>0)saveDB();
   return fixed;
 }
+/* 部分赎回却标成「已赎回」的当票恢复「在当」：
+   规则：应收本金为 0 才是已结清；应收本金 > 0（已收回部分本金）状态应为在当、剩余本金继续计息。 */
+let _partialRedeemDone=false;
+function migratePartialRedeem(){
+  let fixed=0;
+  DB.tickets.forEach(t=>{
+    if(t.status!=='redeemed'||!(t.amount>0))return;
+    const paidIn=(t.initReturnedPrincipal||0)+txSum('收回当金','ticketId',t.id);
+    if(paidIn>0.005&&(t.amount-paidIn)>0.005){
+      t.status='active';t.redeemDate='';t.redeemAmount='';t.dueDate='';
+      fixed++;
+    }
+  });
+  if(fixed>0)saveDB();
+  return fixed;
+}
 function monthsBetween(d1,d2){
   if(!d1||!d2)return 0;
   const a=pD(d1),b=pD(d2);
@@ -442,6 +458,7 @@ async function cloudLoad(){
     if(rows&&rows.length&&rows[0].data){
       DB=await decState(rows[0].data,AES_KEY);
       try{localStorage.setItem(KEY,JSON.stringify(DB))}catch(e){}
+      _partialRedeemDone=false; // 重新检查部分赎回当票的状态一致
       return true
     }
     await cloudSaveNow();
@@ -815,6 +832,7 @@ function renderNav(){
 }
 function nav(p){UI.page=p;renderNav();renderPage()}
 function renderPage(){
+  if(!_partialRedeemDone){_partialRedeemDone=true;try{migratePartialRedeem()}catch(e){}}
   const c=$('#content');
   const titles={dashboard:['首页·提醒中心','待收、待付、在当提醒一目了然'],flow:['资金流水','录入收支，自动滚动余额'],pawn:['典当管理','当票台账·汇总·明细·绝当'],financing:['筹资管理','筹资台账·汇总·明细'],capital:['初始投资资金','初始资金的来源与去向'],customer:['客户信息','当户与筹资人档案'],fee:['费用管理','费用明细·汇总·月度年度'],report:['报表中心','自动生成·可导出打印'],data:['数据管理','导入导出·备份恢复·参数']};
   $('#pageTitle').textContent=titles[UI.page][0];
@@ -1265,19 +1283,20 @@ function renderPawn(c){
 function setPTab(t){UI.ptab=t;renderPage()}
 function rptPawnList(){
   const list=DB.tickets.slice().sort((a,b)=>cmpISO(b.pawnDate,a.pawnDate)).filter(t=>{
-    if(pawnFilter.status&&t.status!==pawnFilter.status)return false;
+    if(pawnFilter.status&&ticketEffStatus(t)!==pawnFilter.status)return false;
     if(pawnFilter.kw&&!((t.no||'')+custName(t.customerId)+(t.itemName||'')).includes(pawnFilter.kw))return false;
     return true;
   });
   const rows=list.map(t=>{
     const st=ticketStats(t);
+    const es=ticketEffStatus(t,st);
     return '<tr><td class="ctr no-print"><input type="checkbox" class="tk_chk" value="'+t.id+'" onchange="App.updateTicketSelCnt()"></td><td>'+esc(t.no)+'</td><td>'+esc(custName(t.customerId))+'</td><td>'+dispD(t.pawnDate)+'</td><td>'+esc(t.category||'')+'</td>'+
     '<td class="num">'+fmt(t.amount)+'</td><td class="ctr">'+t.monthlyRate+'%</td><td>'+(t.dueDate?dispD(t.dueDate):'<span class="muted">未赎回</span>')+'</td>'+
-    '<td class="ctr"><span class="tag '+stTag(t.status)+'">'+TK_ST[t.status]+'</span></td>'+
+    '<td class="ctr"><span class="tag '+stTag(es)+'">'+TK_ST[es]+'</span></td>'+
     '<td class="num">'+fmt(st.receivablePrincipal)+'</td><td class="num">'+fmt(st.received)+'</td><td class="num">'+fmt(st.owedInterest)+'</td><td class="num '+(st.owedTotal>0?'neg':'')+'">'+fmt(st.owedTotal)+'</td>'+
     '<td class="ctr no-print"><button class="btn link" onclick="App.newTicket(\''+t.id+'\')">编辑</button>'+
     '<button class="btn link" onclick="App.receiveInterest(\''+t.id+'\')">收息</button>'+
-    (t.status==='active'||t.status==='renewed'?'<button class="btn link" onclick="App.renewTicket(\''+t.id+'\')">续当</button><button class="btn link" onclick="App.redeemTicket(\''+t.id+'\')">赎回</button><button class="btn link red" onclick="App.forfeitTicket(\''+t.id+'\')">绝当</button>':'')+
+    (es==='active'||es==='renewed'?'<button class="btn link" onclick="App.renewTicket(\''+t.id+'\')">续当</button><button class="btn link" onclick="App.redeemTicket(\''+t.id+'\')">赎回</button><button class="btn link red" onclick="App.forfeitTicket(\''+t.id+'\')">绝当</button>':'')+
     '<button class="btn link red" onclick="App.delTicket(\''+t.id+'\')">删</button></td></tr>';
   }).join('');
   const totalAmount=list.reduce((s,t)=>s+t.amount,0);
@@ -1290,6 +1309,16 @@ function rptPawnList(){
   '</div>';
 }
 function stTag(s){return{active:'g',renewed:'b',redeemed:'gr',forfeit:'r'}[s]||'g'}
+/* 当票有效状态（台账显示/筛选用）：部分赎回（已收回部分本金、仍有应收本金）状态应为在当、不能显示已结清；
+   应收本金归零才算已结清（赎回流程写入 redeemed）。绝当保持绝当。 */
+function ticketEffStatus(t,st){
+  if(t.status==='forfeit')return 'forfeit';
+  if(t.status!=='redeemed')return t.status;
+  if(!(t.amount>0))return t.status;
+  const s=st||ticketStats(t);
+  if(s.receivablePrincipal>0.005&&s.returned>0.005)return 'active';
+  return 'redeemed';
+}
 
 function newTicket(id){
   let t={id:'',no:'',customerId:'',pawnDate:todayISO(),category:'房产',itemName:'',quantity:'',unitPrice:'',evalTotal:'',amount:'',monthlyRate:'',months:1,dueDate:'',status:'active',redeemDate:'',redeemAmount:'',remark:'',rateChanges:[],initAccruedInterest:0,initReceivedInterest:0,initReturnedPrincipal:0,accStartDate:''};
@@ -1471,21 +1500,18 @@ function saveRedeem(id){
   const prin=num(fv('rd_prin'));
   const inte=num(fv('rd_int'));
   const intDate=normDate(fv('rd_int_date'))||date;
-  const partial=document.getElementById('rd_partial')&&document.getElementById('rd_partial').checked;
   if(!date){toast('请填写日期');return}
   if(prin<=0){toast('赎回本金必须大于0');return}
   const st=ticketStats(t);
   if(prin>st.receivablePrincipal){toast('赎回本金超过应收本金 '+fmt(st.receivablePrincipal)+' 元');return}
-  if(!NO_LINK&&prin>0)DB.transactions.push({id:uid('T'),date:date,summary:'赎回本金-'+custName(t.customerId),category:'收回当金',amount:prin,customerId:t.customerId,ticketId:t.id,financingId:'',feeItem:'',note:(partial?'部分赎回':'')});
-  if(!NO_LINK&&inte>0)DB.transactions.push({id:uid('T'),date:intDate,summary:'赎回结息-'+custName(t.customerId),category:'当金利息收入',amount:inte,customerId:t.customerId,ticketId:t.id,financingId:'',feeItem:'',note:(partial?'部分赎回':'')});
-  if(partial){
-    const remaining=st.receivablePrincipal-prin;
-    if(remaining>0){
-      t.status='active';
-    }else{
-      t.status='redeemed';t.redeemDate=date;t.dueDate=date;t.redeemAmount=prin+inte;
-    }
-    saveDB();closeModal();toast(remaining>0?'部分赎回成功，剩余本金 '+fmt(remaining)+' 元继续计息':'已结清');renderPage();
+  // 以「应收本金是否归零」判定是否结清：仍有剩余本金 = 部分赎回 → 保持在当、剩余本金继续计息
+  const remaining=st.receivablePrincipal-prin;
+  const isPartial=remaining>0.005;
+  if(!NO_LINK&&prin>0)DB.transactions.push({id:uid('T'),date:date,summary:'赎回本金-'+custName(t.customerId),category:'收回当金',amount:prin,customerId:t.customerId,ticketId:t.id,financingId:'',feeItem:'',note:(isPartial?'部分赎回':'')});
+  if(!NO_LINK&&inte>0)DB.transactions.push({id:uid('T'),date:intDate,summary:'赎回结息-'+custName(t.customerId),category:'当金利息收入',amount:inte,customerId:t.customerId,ticketId:t.id,financingId:'',feeItem:'',note:(isPartial?'部分赎回':'')});
+  if(isPartial){
+    t.status='active';
+    saveDB();closeModal();toast('部分赎回成功，剩余本金 '+fmt(remaining)+' 元继续计息');renderPage();
   }else{
     t.status='redeemed';t.redeemDate=date;t.dueDate=date;t.redeemAmount=prin+inte;
     saveDB();closeModal();toast('已结清');renderPage();
@@ -3141,6 +3167,7 @@ function restoreDB(el){
       DB=d;
       if(!DB.forfeits)DB.forfeits=[];
       if(!DB.settings.feeItems)DB.settings.feeItems=[];
+      _partialRedeemDone=false;
       saveDB();UI.rcust='';UI.rperson='';renderPage();
       toast('数据已恢复');
     }catch(e){toast('备份文件格式不正确，恢复失败')}
@@ -4300,6 +4327,7 @@ function importPawnBatch(){
         }
       });
       saveDB();
+      migratePartialRedeem();
       const fr=fixTicketRates();
       const fd=migrateDueDates();
       let msg='导入完成：当票新增 '+added+' 条'+(skipped?('，跳过 '+skipped+' 条（重复）'):'')+'，收息记录 '+intAdded+' 条，收回当金 '+prinAdded+' 条';
